@@ -44,6 +44,29 @@ pub fn spawn_rescue_key(shared: &'static Shared, on_fire: fn(&'static Shared)) {
     }
 }
 
+/// Start the edge-cursor worker: keeps the pointer whole at edges shared with another screen
+/// (see [`crate::edge_cursor`]). Windows only; Linux draws its own pointer per output.
+pub fn spawn_edge_cursor(shared: &'static Shared) {
+    #[cfg(windows)]
+    windows::edge_cursor::spawn(shared);
+    #[cfg(not(windows))]
+    {
+        let _ = shared;
+    }
+}
+
+/// A new layout was loaded: the edge-cursor worker re-reads it.
+pub fn edge_cursor_layout_changed() {
+    #[cfg(windows)]
+    windows::edge_cursor::layout_changed();
+}
+
+/// On the way out: stop the edge-cursor worker and put the user's pointer scheme back.
+pub fn edge_cursor_shutdown() {
+    #[cfg(windows)]
+    windows::edge_cursor::shutdown();
+}
+
 /// Tell the listener the desired shortcut changed. Safe to call when it never
 /// started — it is a post to a thread id that is still zero.
 pub fn rescue_shortcut_changed(shared: &Shared) {

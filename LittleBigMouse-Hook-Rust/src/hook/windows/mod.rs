@@ -7,6 +7,7 @@
 //! `WM_BREAK_LOOP` (re-reconcile) or `WM_QUIT` (stop).
 
 pub mod display;
+pub mod edge_cursor;
 pub mod mouse;
 pub mod rescue_key;
 pub mod win_events;

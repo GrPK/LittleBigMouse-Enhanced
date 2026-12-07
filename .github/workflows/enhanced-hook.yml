@@ -1,0 +1,62 @@
+# LittleBigMouse-Enhanced (fork) hook build, feat/** and ci/** branches: runs the Rust hook
+# suites and builds the release hook with SHA-256 sums and a build-provenance attestation, so a
+# build can be checked before it replaces LittleBigMouse.Hook.exe of an installed LBM 5.6.0.
+# The upstream "Build" workflow (UI + installer) still runs on master and pull requests only.
+name: enhanced-hook
+
+on:
+  push:
+    branches: ['feat/**', 'ci/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  HOOK_RUST_PROJECT: LittleBigMouse-Hook-Rust\Cargo.toml
+
+jobs:
+  hook:
+    runs-on: windows-latest
+    permissions:
+      contents: read
+      id-token: write       # Sigstore certificate for the attestation
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # windows-latest ships a stable Rust toolchain; record which one built this.
+      - name: Toolchain
+        run: |
+          rustc --version
+          cargo --version
+
+      - name: Test (Rust hook)
+        run: cargo test --manifest-path $env:HOOK_RUST_PROJECT
+
+      - name: Build hook (release)
+        run: cargo build --release --manifest-path $env:HOOK_RUST_PROJECT
+
+      - name: Stage, checksums and build info
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory out | Out-Null
+          # Cargo cannot name a target with a '.', the UI launches the contract name.
+          Copy-Item LittleBigMouse-Hook-Rust\target\release\lbm-hook.exe out\LittleBigMouse.Hook.exe
+          @("commit: $env:GITHUB_SHA", "ref: $env:GITHUB_REF", "run: $env:GITHUB_RUN_ID", "rustc: $(rustc --version)") | Set-Content out/BUILD-INFO.txt -Encoding ascii
+          Get-ChildItem out -File | Where-Object Name -ne 'SHA256SUMS' | Sort-Object Name | ForEach-Object {
+            '{0}  {1}' -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.Name
+          } | Set-Content out/SHA256SUMS -Encoding ascii
+          Get-Content out/BUILD-INFO.txt, out/SHA256SUMS
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: out/LittleBigMouse.Hook.exe
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lbm-hook-${{ github.sha }}
+          path: out/
+          if-no-files-found: error

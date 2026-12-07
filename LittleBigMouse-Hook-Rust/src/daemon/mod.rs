@@ -226,6 +226,7 @@ fn load_layout(shared: &Shared, xml: &str, keep_hooked: bool) -> Option<LoadInfo
             .last_layout_xml
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = xml.to_string();
+        hook::edge_cursor_layout_changed();
         eprintln!(
             "[LittleBigMouse.Hook] layout loaded: {} zones ({} main){tag}",
             info.zones, info.main

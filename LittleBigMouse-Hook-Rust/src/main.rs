@@ -73,6 +73,12 @@ fn main() {
     // Heal silent OS removal of the low-level mouse hook (Windows only; no-op elsewhere).
     hook::spawn_watchdog(shared);
 
+    // Keep the pointer whole at edges shared with another screen (Windows only).
+    hook::spawn_edge_cursor(shared);
+
     // Run the platform's hook/event loop on this thread until a `Quit` command.
     hook::run(shared);
+
+    // A cropped pointer must not outlive the daemon.
+    hook::edge_cursor_shutdown();
 }

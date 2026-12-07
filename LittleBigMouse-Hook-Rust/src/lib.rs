@@ -9,6 +9,7 @@
 //! together replace the historical C++ daemon in distributable builds.
 
 pub mod daemon;
+pub mod edge_cursor;
 pub mod engine;
 pub mod geometry;
 pub mod hook;

@@ -80,9 +80,13 @@ fn process(code: i32, wparam: WPARAM, lparam: LPARAM) -> bool {
     let mut env = Win32Cursor;
     let mut e = MouseEventArg::new(Point::new(loc.0, loc.1));
     engine.on_mouse_move(&mut env, &mut e);
+    drop(engine);
     if e.handled {
         CROSSINGS.fetch_add(1, Ordering::Relaxed);
     }
+    // Where the pointer ends up: LBM placed it itself (a crossing), or Windows applies this move.
+    let (x, y) = if e.handled { super::cursor_pos() } else { loc };
+    super::edge_cursor::notify(x, y);
     e.handled
 }
 
