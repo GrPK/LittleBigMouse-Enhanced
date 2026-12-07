@@ -8,6 +8,11 @@
 //!
 //! Leaving the band restores the user's pointer scheme with `SPI_SETCURSORS`.
 //!
+//! Pointers built here are pixel-exact: by default Windows 11 rescales a pointer created from
+//! memory for the monitor it is shown on, which changes its size near an edge and moves the cut
+//! off the edge. The worker opts out with `SetThreadCursorCreationScaling(NONE)` and picks the
+//! per-monitor size itself.
+//!
 //! Design constraints:
 //! - **Its own thread.** The hook callback only stores the position and, at most once until it
 //!   is handled, posts a message here; it never waits on this thread, and this thread never
@@ -21,7 +26,7 @@
 //! Settings (HKCU\Software\Mgth\LittleBigMouse\Enhanced, DWORD):
 //! - `EdgeCursor`: 0 off, 1 crop only, 2 crop and ghost (default 2);
 //! - `EdgeCursorSize`: 0 size the pointer by the DPI of the tip's screen (default), 1 by the
-//!   system DPI (in case Windows rescales a replaced pointer itself);
+//!   system DPI (for setups where Windows draws one pointer size on every screen);
 //! - `EdgeCursorLog`: 1 appends state changes to `%LOCALAPPDATA%\Mgth\LittleBigMouse\edge-cursor.log`.
 
 use std::collections::HashMap;
@@ -31,7 +36,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use windows::core::{w, PCWSTR};
+use windows::core::{s, w, PCWSTR};
 use windows::Win32::Foundation::{
     COLORREF, FALSE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM,
 };
@@ -41,7 +46,7 @@ use windows::Win32::Graphics::Gdi::{
     BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC,
     MONITOR_DEFAULTTONEAREST,
 };
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Registry::{
     RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_DWORD, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
 };
@@ -49,7 +54,7 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForSystem, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
     CopyIcon, CreateIconIndirect, CreateWindowExW, DefWindowProcW, DestroyCursor, DestroyIcon,
-    DispatchMessageW, GetCursorInfo, GetCursorPos, GetIconInfo, LoadCursorW, LoadImageW, MsgWaitForMultipleObjects,
+    CURSOR_CREATION_SCALING_NONE, DispatchMessageW, GetCursorInfo, GetCursorPos, GetIconInfo, LoadCursorW, LoadImageW, MsgWaitForMultipleObjects,
     PeekMessageW, PostThreadMessageW, RegisterClassExW, SetSystemCursor, SetWindowPos, ShowWindow,
     SystemParametersInfoW, TranslateMessage, UpdateLayeredWindow, CURSORINFO, CURSOR_SHOWING,
     HCURSOR, HICON, HWND_TOPMOST, ICONINFO, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_HELP, IDC_IBEAM,
@@ -218,6 +223,18 @@ fn restore_system_cursors() {
     }
     CROPPED.store(false, Ordering::SeqCst);
     set_marker(false);
+}
+
+/// Pointers created on this thread from now on are never rescaled per monitor. Returns the
+/// previous setting, or `None` before Windows 11 (no such API: nothing is rescaled there).
+fn disable_cursor_scaling() -> Option<u32> {
+    type SetScaling = unsafe extern "system" fn(u32) -> u32;
+    unsafe {
+        let user32 = GetModuleHandleW(w!("user32.dll")).ok()?;
+        let f = GetProcAddress(user32, s!("SetThreadCursorCreationScaling"))?;
+        let f = std::mem::transmute::<unsafe extern "system" fn() -> isize, SetScaling>(f);
+        Some(f(CURSOR_CREATION_SCALING_NONE))
+    }
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -489,10 +506,18 @@ impl Worker {
             // The last run ended with a cropped pointer installed.
             restore_system_cursors();
         }
+        // Before any pointer is created on this thread (the crops and their CopyIcon copies).
+        let scaling = disable_cursor_scaling();
         self.read_settings();
         self.log_line(&format!(
-            "start: mode {} size mode {} base {}",
-            self.mode, self.size_mode, self.base_size
+            "start: mode {} size mode {} base {} cursor scaling {}",
+            self.mode,
+            self.size_mode,
+            self.base_size,
+            match scaling {
+                Some(previous) => format!("off (was {previous})"),
+                None => "not available".to_string(),
+            }
         ));
 
         let mut recheck = false;
@@ -912,6 +937,14 @@ impl Worker {
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
                 );
                 self.shown[i] = true;
+                self.log_line(&format!(
+                    "ghost {:?} on: ({}, {})-({}, {})",
+                    edge,
+                    bmp.rect.left(),
+                    bmp.rect.top(),
+                    bmp.rect.right(),
+                    bmp.rect.bottom()
+                ));
             }
         }
     }
@@ -923,6 +956,7 @@ impl Worker {
                 let _ = ShowWindow(self.ghosts[i], SW_HIDE);
             }
             self.shown[i] = false;
+            self.log_line(&format!("ghost {:?} off", edge));
         }
     }
 
