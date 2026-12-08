@@ -10,7 +10,10 @@
 //! - [`plan`] says which part of the pointer stays on the tip's screen (the system pointer is
 //!   cropped to it) and where the cut part belongs on the neighbour if both screens were one
 //!   surface (the "ghost"), through the same zone links that move the hotspot;
-//! - [`Image`] and [`render_ghost`] do the pixel work (crop, scale, premultiply).
+//! - [`parts`] and [`physical_scale`] lay out a pointer drawn in place of the system one:
+//!   one piece per screen it covers, all at the physical size of the screen it came from;
+//! - [`Image`], [`render_ghost`], [`render_part`] and [`compose`] do the pixel work (crop,
+//!   scale, premultiply, join the pieces into one bitmap).
 //!
 //! Everything here is pure and unit tested; the Win32 side is `hook::windows::edge_cursor`.
 
@@ -242,15 +245,152 @@ pub struct GhostBitmap {
 /// Draw `img` scaled by `ghost.scale` with its hotspot at `ghost.hotspot`, clipped to
 /// `ghost.clip`. Bilinear on premultiplied channels. `None` when nothing visible is left.
 pub fn render_ghost(img: &Image, ghost: &Ghost) -> Option<GhostBitmap> {
-    let s = ghost.scale;
+    render(img, ghost.hotspot, ghost.scale, ghost.clip)
+}
+
+impl Ink {
+    /// The ink of the image drawn `k` times larger, rounded outwards.
+    pub fn scaled(self, k: f64) -> Ink {
+        Ink {
+            left: (self.left as f64 * k).floor() as i32,
+            top: (self.top as f64 * k).floor() as i32,
+            right: (self.right as f64 * k).ceil() as i32,
+            bottom: (self.bottom as f64 * k).ceil() as i32,
+        }
+    }
+
+    /// `m` more pixels on every side.
+    pub fn grown(self, m: i32) -> Ink {
+        Ink {
+            left: self.left - m,
+            top: self.top - m,
+            right: self.right + m,
+            bottom: self.bottom + m,
+        }
+    }
+}
+
+/// Pixels of `zone` per pixel of `origin` for the same physical length: how much larger an
+/// image made for `origin` is drawn on `zone` to keep its physical size. Across an edge linked
+/// at `tip` this is the link's own ratio, so the pieces on both sides join exactly; otherwise
+/// the ratio of the two screens' DPI.
+pub fn physical_scale(layout: &ZonesLayout, tip: Point<i32>, zone: ZoneId, origin: ZoneId) -> f64 {
+    if zone == origin {
+        return 1.0;
+    }
+    for edge in Edge::ALL {
+        if let Some(g) = ghost(layout, zone, edge, tip) {
+            if g.target == origin {
+                return 1.0 / g.scale;
+            }
+        }
+    }
+    match (layout.arena.get(zone), layout.arena.get(origin)) {
+        (Some(z), Some(o)) if z.dpi > 0.0 && o.dpi > 0.0 && (z.dpi / o.dpi).is_finite() => z.dpi / o.dpi,
+        _ => 1.0,
+    }
+}
+
+/// One piece of a pointer drawn by the worker: the image scaled by `scale`, its hotspot at
+/// `hotspot`, clipped to `clip` (the bounds of `zone`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Part {
+    pub zone: ZoneId,
+    pub hotspot: (f64, f64),
+    pub scale: f64,
+    pub clip: Rect<i32>,
+}
+
+/// The pieces of a pointer drawn in place of the system one near an edge: the tip's screen
+/// gets the image at `scale` (its pixels per image pixel) with the hotspot on the tip, and
+/// every linked neighbour the `ink` (tip-screen pixels, same scale) reaches gets its piece
+/// where it physically belongs, so the pieces join as one pointer of one physical size.
+/// `None` when the ink stays inside the tip's screen.
+pub fn parts(layout: &ZonesLayout, tip: Point<i32>, ink: Ink, scale: f64) -> Option<Vec<Part>> {
+    let p = plan(layout, tip, ink)?;
+    let mut out = vec![Part {
+        zone: p.zone,
+        hotspot: (tip.x() as f64, tip.y() as f64),
+        scale,
+        clip: p.keep,
+    }];
+    out.extend(p.ghosts.iter().map(|g| Part {
+        zone: g.target,
+        hotspot: g.hotspot,
+        scale: scale * g.scale,
+        clip: g.clip,
+    }));
+    Some(out)
+}
+
+/// Draw `img` for one [`Part`].
+pub fn render_part(img: &Image, part: &Part) -> Option<GhostBitmap> {
+    render(img, part.hotspot, part.scale, part.clip)
+}
+
+/// One bitmap holding all `bitmaps` at their places (premultiplied "over"), so a single
+/// layered window shows every piece in the same frame. `None` for no bitmaps.
+pub fn compose(bitmaps: &[GhostBitmap]) -> Option<GhostBitmap> {
+    let first = bitmaps.first()?;
+    let (mut l, mut t, mut r, mut b) = (
+        first.rect.left(),
+        first.rect.top(),
+        first.rect.right(),
+        first.rect.bottom(),
+    );
+    for bm in &bitmaps[1..] {
+        l = l.min(bm.rect.left());
+        t = t.min(bm.rect.top());
+        r = r.max(bm.rect.right());
+        b = b.max(bm.rect.bottom());
+    }
+    let (w, h) = (r - l, b - t);
+    let mut px = vec![0u32; (w * h) as usize];
+    for bm in bitmaps {
+        let (bw, bh) = (bm.rect.width(), bm.rect.height());
+        let (ox, oy) = (bm.rect.left() - l, bm.rect.top() - t);
+        for y in 0..bh {
+            for x in 0..bw {
+                let i = ((oy + y) * w + ox + x) as usize;
+                px[i] = over(bm.px[(y * bw + x) as usize], px[i]);
+            }
+        }
+    }
+    Some(GhostBitmap {
+        rect: Rect::new(l, t, w, h),
+        px,
+    })
+}
+
+/// Premultiplied `src` over `dst`.
+fn over(src: u32, dst: u32) -> u32 {
+    let sa = src >> 24;
+    if sa == 255 || dst == 0 {
+        return src;
+    }
+    if sa == 0 {
+        return dst;
+    }
+    let inv = 255 - sa;
+    let ch = |shift: u32| {
+        let s = (src >> shift) & 0xff;
+        let d = (dst >> shift) & 0xff;
+        (s + (d * inv + 127) / 255).min(255)
+    };
+    (ch(24) << 24) | (ch(16) << 16) | (ch(8) << 8) | ch(0)
+}
+
+/// Draw `img` scaled by `s` with its hotspot at `hotspot`, clipped to `clip`. Bilinear on
+/// premultiplied channels. `None` when nothing visible is left.
+fn render(img: &Image, hotspot: (f64, f64), s: f64, clip: Rect<i32>) -> Option<GhostBitmap> {
     if !(s.is_finite() && s > 0.0) {
         return None;
     }
-    let x0 = ghost.hotspot.0 - img.hotspot.0 as f64 * s;
-    let y0 = ghost.hotspot.1 - img.hotspot.1 as f64 * s;
+    let x0 = hotspot.0 - img.hotspot.0 as f64 * s;
+    let y0 = hotspot.1 - img.hotspot.1 as f64 * s;
     let x1 = x0 + img.width as f64 * s;
     let y1 = y0 + img.height as f64 * s;
-    let c = ghost.clip;
+    let c = clip;
     let left = (x0.floor() as i32).max(c.left());
     let top = (y0.floor() as i32).max(c.top());
     let right = (x1.ceil() as i32).min(c.right());
@@ -480,5 +620,105 @@ mod tests {
         // The inner 2 x 2 is fully inside the source: solid.
         assert_eq!(out.px[4 + 1], 0xff00_ff00);
         assert_eq!(out.px[2 * 4 + 2], 0xff00_ff00);
+    }
+
+    #[test]
+    fn ink_scales_outwards_and_grows() {
+        let ink = Ink {
+            left: -3,
+            top: -3,
+            right: 20,
+            bottom: 26,
+        };
+        let half = Ink {
+            left: -2,
+            top: -2,
+            right: 10,
+            bottom: 13,
+        };
+        assert_eq!(ink.scaled(0.5), half);
+        let grown = Ink {
+            left: -7,
+            top: -7,
+            right: 24,
+            bottom: 30,
+        };
+        assert_eq!(ink.grown(4), grown);
+    }
+
+    #[test]
+    fn physical_scale_follows_the_link_between_the_two_screens() {
+        let l = layout();
+        let (top, main) = (zone_named(&l, "Top"), zone_named(&l, "Main"));
+        let tip = Point::new(2056, -1);
+        assert!(close(physical_scale(&l, tip, top, top), 1.0));
+        // An image made for Main, shown on Top: smaller by the inverse of Top's bottom link.
+        let link = 3840.0 / (3231.0 - 889.0);
+        assert!(close(physical_scale(&l, tip, top, main), 1.0 / link));
+    }
+
+    #[test]
+    fn drawn_pieces_keep_the_origin_size_on_both_sides() {
+        let l = layout();
+        let (top, main) = (zone_named(&l, "Top"), zone_named(&l, "Main"));
+        let tip = Point::new(2056, -1);
+        // The pointer comes from Main: drawn smaller on Top, at its own size on Main.
+        let k = physical_scale(&l, tip, top, main);
+        let ps = parts(&l, tip, ARROW.scaled(k), k).expect("spills onto Main");
+        assert_eq!(ps.len(), 2);
+        assert_eq!(ps[0].zone, top);
+        assert!(close(ps[0].scale, k));
+        assert_eq!(ps[0].hotspot, (2056.0, -1.0));
+        assert_eq!(ps[0].clip, Rect::new(1024, -1080, 1920, 1080));
+        assert_eq!(ps[1].zone, main);
+        assert!(close(ps[1].scale, 1.0));
+        assert_eq!(ps[1].clip, Rect::new(0, 0, 3840, 2160));
+    }
+
+    #[test]
+    fn a_pointer_well_inside_its_screen_has_no_pieces() {
+        assert_eq!(parts(&layout(), Point::new(1000, 1000), ARROW.grown(16), 1.0), None);
+    }
+
+    #[test]
+    fn the_pieces_of_a_drawn_pointer_meet_at_the_edge() {
+        // A solid 4 x 8 image, hotspot at its top-left, tip 2 rows above Main's top edge.
+        let l = layout();
+        let top = zone_named(&l, "Top");
+        let img = image(4, 8, (0, 0), vec![0xff20_4060; 32]);
+        let tip = Point::new(2056, -2);
+        let ps = parts(&l, tip, img.ink().unwrap(), 1.0).expect("spills onto Main");
+        let above = render_part(&img, &ps[0]).expect("visible on Top");
+        let below = render_part(&img, &ps[1]).expect("visible on Main");
+        assert_eq!(ps[0].zone, top);
+        assert_eq!(above.rect, Rect::new(2056, -2, 4, 2));
+        // The rest starts on Main's first row, scaled by the link.
+        assert_eq!(below.rect.top(), 0);
+        let scaled_rest = (6.0 * ps[1].scale).ceil() as i32;
+        assert!((below.rect.height() - scaled_rest).abs() <= 1);
+    }
+
+    #[test]
+    fn compose_places_each_piece_in_one_bitmap() {
+        let a = GhostBitmap {
+            rect: Rect::new(10, 10, 2, 1),
+            px: vec![0xff00_00ff, 0xff00_00ff],
+        };
+        let b = GhostBitmap {
+            rect: Rect::new(13, 12, 1, 1),
+            px: vec![0x8000_4000],
+        };
+        let out = compose(&[a, b]).expect("two pieces");
+        assert_eq!(out.rect, Rect::new(10, 10, 4, 3));
+        assert_eq!(&out.px[0..4], &[0xff00_00ff, 0xff00_00ff, 0, 0]);
+        assert_eq!(out.px[2 * 4 + 3], 0x8000_4000);
+        assert_eq!(compose(&[]), None);
+    }
+
+    #[test]
+    fn over_blends_premultiplied() {
+        // Half-transparent black over opaque white: opaque mid grey.
+        assert_eq!(over(0x8000_0000, 0xffff_ffff), 0xff7f_7f7f);
+        assert_eq!(over(0, 0xff12_3456), 0xff12_3456);
     }
 }

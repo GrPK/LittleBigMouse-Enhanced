@@ -1,10 +1,15 @@
 //! Edge cursor worker: the Win32 half of [`crate::edge_cursor`].
 //!
-//! While the pointer tip is within one pointer length of an edge shared with another screen:
-//! - **crop**: the current system pointer is replaced (`SetSystemCursor`) by a copy whose pixels
-//!   past the edge are transparent, so Windows draws nothing at the wrong place on the neighbour;
-//! - **ghost**: the cut part is drawn in a click-through layered window on the neighbour, where
-//!   it physically belongs (same link mapping as a crossing).
+//! While the pointer comes within reach of an edge shared with another screen:
+//! - **drawn** (mode 2, default): every handled system pointer is replaced (`SetSystemCursor`)
+//!   by a blank one, and the worker draws the whole pointer in one click-through layered
+//!   window: the piece on the tip's screen at the tip, the piece past the edge on the neighbour
+//!   where it physically belongs (same link mapping as a crossing). Both pieces move in the
+//!   same frame, so they stay joined while the mouse moves, and a crossing never shows Windows'
+//!   pointer at the old shape for a frame. Across the edge the pointer keeps the physical size
+//!   of the screen it was last wholly on, and takes the new screen's size once wholly across.
+//! - **crop** (mode 1): the current system pointer is replaced by a copy whose pixels past the
+//!   edge are transparent, so Windows draws nothing at the wrong place; nothing is drawn.
 //!
 //! Leaving the band restores the user's pointer scheme with `SPI_SETCURSORS`.
 //!
@@ -24,7 +29,7 @@
 //!   registry marker remembers that).
 //!
 //! Settings (HKCU\Software\Mgth\LittleBigMouse\Enhanced, DWORD):
-//! - `EdgeCursor`: 0 off, 1 crop only, 2 crop and ghost (default 2);
+//! - `EdgeCursor`: 0 off, 1 crop only, 2 drawn (default 2);
 //! - `EdgeCursorSize`: 0 size the pointer by the DPI of the tip's screen (default), 1 by the
 //!   system DPI (for setups where Windows draws one pointer size on every screen);
 //! - `EdgeCursorLog`: 1 appends state changes to `%LOCALAPPDATA%\Mgth\LittleBigMouse\edge-cursor.log`.
@@ -66,10 +71,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TRANSPARENT, WS_POPUP,
 };
 
-use crate::edge_cursor::{self, Edge, GhostBitmap, Image, Ink};
+use crate::edge_cursor::{self, GhostBitmap, Image, Ink};
 use crate::geometry::Point;
 use crate::shared::Shared;
-use crate::zones::ZonesLayout;
+use crate::zones::{ZoneId, ZonesLayout};
 
 /// Posted by the hook: the pointer moved outside the quiet box.
 const WM_EDGE_MOVED: u32 = WM_APP + 3;
@@ -235,6 +240,11 @@ fn disable_cursor_scaling() -> Option<u32> {
         let f = std::mem::transmute::<unsafe extern "system" fn() -> isize, SetScaling>(f);
         Some(f(CURSOR_CREATION_SCALING_NONE))
     }
+}
+
+/// The middle pixel of a screen (to ask Windows for its DPI).
+fn middle(b: crate::geometry::Rect<i32>) -> (i32, i32) {
+    ((b.left() + b.right()) / 2, (b.top() + b.bottom()) / 2)
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -464,8 +474,14 @@ struct Worker {
     images: HashMap<(usize, i32), Option<Rc<Loaded>>>,
     crops: HashMap<CropKey, HICON>,
     current: Option<CropKey>,
-    ghosts: [HWND; 4],
-    shown: [bool; 4],
+    /// Mode 2: every handled system pointer is blank right now.
+    hidden: bool,
+    blank: Option<HICON>,
+    /// The screen the pointer was last wholly on: its physical size is kept across an edge.
+    origin: Option<ZoneId>,
+    /// The layered window that draws the pointer (mode 2).
+    window: HWND,
+    shown: bool,
     class_registered: bool,
 }
 
@@ -489,8 +505,11 @@ impl Worker {
             images: HashMap::new(),
             crops: HashMap::new(),
             current: None,
-            ghosts: [HWND::default(); 4],
-            shown: [false; 4],
+            hidden: false,
+            blank: None,
+            origin: None,
+            window: HWND::default(),
+            shown: false,
             class_registered: false,
         }
     }
@@ -522,7 +541,7 @@ impl Worker {
 
         let mut recheck = false;
         loop {
-            let active = self.current.is_some() || self.shown.iter().any(|&s| s);
+            let active = self.installed() || self.shown;
             let timeout = if active || recheck { POLL } else { u32::MAX };
             unsafe {
                 let _ = MsgWaitForMultipleObjects(None, FALSE, timeout, QS_ALLINPUT);
@@ -637,6 +656,8 @@ impl Worker {
         );
         if tip.0 >= quiet.0 && tip.0 < quiet.2 && tip.1 >= quiet.1 && tip.1 < quiet.3 {
             self.deactivate();
+            // Wholly on this screen: the next edge starts from its size.
+            self.origin = None;
             set_quiet(Some(quiet));
             return;
         }
@@ -648,7 +669,7 @@ impl Worker {
             ..Default::default()
         };
         if unsafe { GetCursorInfo(&mut ci) }.is_err() || ci.flags != CURSOR_SHOWING {
-            self.hide_ghosts();
+            self.hide_window();
             return;
         }
         let Some(kind) = self
@@ -660,7 +681,7 @@ impl Worker {
             return;
         };
 
-        if self.settings_read.map_or(true, |t| t.elapsed() >= SETTINGS_EVERY) && self.current.is_none() {
+        if self.settings_read.map_or(true, |t| t.elapsed() >= SETTINGS_EVERY) && !self.installed() {
             self.read_settings();
             if self.mode == 0 {
                 self.deactivate();
@@ -668,7 +689,20 @@ impl Worker {
             }
         }
 
-        let size = self.size_at(tip);
+        if self.mode == 1 {
+            self.update_crop(point, kind);
+        } else {
+            self.update_drawn(point, kind);
+        }
+    }
+
+    /// Mode 1: the system pointer cropped at the edge, nothing drawn on the neighbour.
+    fn update_crop(&mut self, point: Point<i32>, kind: usize) {
+        if self.hidden {
+            self.restore();
+        }
+        self.hide_window();
+        let size = self.size_at((point.x(), point.y()));
         let Some(loaded) = self.image(kind, size) else {
             self.deactivate();
             return;
@@ -681,27 +715,161 @@ impl Worker {
             self.deactivate();
             return;
         };
-
         let crop = loaded.img.crop_box(point, plan.keep);
         self.install_crop((kind, size, crop), &loaded.img);
+    }
 
-        let mut wanted = [false; 4];
-        if self.mode >= 2 {
-            for ghost in &plan.ghosts {
-                if let Some(bmp) = edge_cursor::render_ghost(&loaded.img, ghost) {
-                    let i = ghost.edge.index();
-                    if !wanted[i] {
-                        wanted[i] = true;
-                        self.show_ghost(ghost.edge, &bmp);
+    /// Mode 2: near a shared edge the system pointers are blank and the worker draws the whole
+    /// pointer in one layered window, every piece where it physically belongs. While the pointer
+    /// straddles two screens it keeps the physical size of the screen it was last wholly on.
+    fn update_drawn(&mut self, point: Point<i32>, kind: usize) {
+        if self.current.is_some() {
+            self.restore();
+        }
+        if !self.hidden {
+            // Every size this shape can need while blank: loading one later would have to
+            // bring Windows' pointer back for a moment.
+            self.preload(kind);
+        }
+        // Twice at most: once more when the pointer turns out to be wholly on the tip's screen.
+        for _ in 0..2 {
+            let (zone, origin, origin_center) = {
+                let Some(layout) = self.layout.as_ref() else {
+                    self.deactivate();
+                    return;
+                };
+                let Some(zone) = layout.containing_pixel(point) else {
+                    self.deactivate();
+                    return;
+                };
+                let origin = self.origin.filter(|o| layout.arena.get(*o).is_some()).unwrap_or(zone);
+                (zone, origin, middle(layout.arena[origin].pixels_bounds()))
+            };
+            let size = self.size_at(origin_center);
+            let Some(loaded) = self.image(kind, size) else {
+                self.deactivate();
+                return;
+            };
+            let margin = (self.size_at((point.x(), point.y())) / 2).max(8);
+            let Some(layout) = self.layout.as_ref() else {
+                self.deactivate();
+                return;
+            };
+            let k = edge_cursor::physical_scale(layout, point, zone, origin);
+            let ink = loaded.ink.scaled(k);
+            let straddles = edge_cursor::plan(layout, point, ink).is_some();
+            if !straddles && origin != zone {
+                // Wholly on the tip's screen now: from here on it has that screen's size.
+                self.set_origin(zone);
+                continue;
+            }
+            let Some(parts) = edge_cursor::parts(layout, point, ink.grown(margin), k) else {
+                // Clear of every shared edge: Windows draws its own pointer again.
+                self.set_origin(zone);
+                self.leave_drawn();
+                return;
+            };
+            let bitmaps: Vec<GhostBitmap> = parts
+                .iter()
+                .filter_map(|p| edge_cursor::render_part(&loaded.img, p))
+                .collect();
+            if !self.hidden {
+                self.log_line(&format!(
+                    "drawn on: kind {kind} size {size} origin {}",
+                    self.zone_name(origin)
+                ));
+            }
+            match edge_cursor::compose(&bitmaps) {
+                Some(bmp) => self.show_window(&bmp),
+                None => self.hide_window(),
+            }
+            // After the drawn pointer is up, so there is no frame without a pointer.
+            self.hide_system_cursors();
+            self.set_origin(origin);
+            return;
+        }
+    }
+
+    fn preload(&mut self, kind: usize) {
+        let centers: Vec<(i32, i32)> = match self.layout.as_ref() {
+            Some(l) => l
+                .main_zones
+                .iter()
+                .map(|&z| middle(l.arena[z].pixels_bounds()))
+                .collect(),
+            None => return,
+        };
+        for c in centers {
+            let size = self.size_at(c);
+            let _ = self.image(kind, size);
+        }
+    }
+
+    fn set_origin(&mut self, zone: ZoneId) {
+        if self.origin != Some(zone) {
+            if self.hidden {
+                self.log_line(&format!("origin {}", self.zone_name(zone)));
+            }
+            self.origin = Some(zone);
+        }
+    }
+
+    fn zone_name(&self, zone: ZoneId) -> String {
+        self.layout
+            .as_ref()
+            .and_then(|l| l.arena.get(zone))
+            .map_or_else(|| "?".to_string(), |z| z.name.clone())
+    }
+
+    /// A pointer of ours is installed: a crop (mode 1) or the blank pointers (mode 2).
+    fn installed(&self) -> bool {
+        self.current.is_some() || self.hidden
+    }
+
+    /// Every handled system pointer becomes a blank one (same position, nothing drawn), so the
+    /// application can switch shapes without Windows drawing its own pointer at the edge.
+    fn hide_system_cursors(&mut self) {
+        if self.hidden {
+            return;
+        }
+        let blank = match self.blank {
+            Some(b) => b,
+            None => {
+                let img = Image {
+                    width: 32,
+                    height: 32,
+                    hotspot: (0, 0),
+                    px: vec![0; 32 * 32],
+                };
+                let Some(b) = (unsafe { make_cursor(&img) }) else {
+                    self.log_line("blank: CreateIconIndirect failed");
+                    return;
+                };
+                self.blank = Some(b);
+                b
+            }
+        };
+        set_marker(true);
+        CROPPED.store(true, Ordering::SeqCst);
+        for (_, id, _) in KINDS {
+            // SetSystemCursor takes ownership of (and destroys) what it is given: hand it a copy.
+            if let Ok(copy) = unsafe { CopyIcon(blank) } {
+                if unsafe { SetSystemCursor(HCURSOR(copy.0), SYSTEM_CURSOR_ID(id)) }.is_err() {
+                    unsafe {
+                        let _ = DestroyIcon(copy);
                     }
                 }
             }
         }
-        for edge in Edge::ALL {
-            if !wanted[edge.index()] {
-                self.hide_ghost(edge);
-            }
+        self.hidden = true;
+    }
+
+    /// Back to Windows' own pointer, then the drawn one goes (no frame without a pointer).
+    fn leave_drawn(&mut self) {
+        if self.hidden {
+            self.restore();
         }
+        self.hide_window();
     }
 
     /// Pointer size in pixels on the tip's screen, as Windows picks it from the scheme.
@@ -725,8 +893,8 @@ impl Worker {
         if let Some(cached) = self.images.get(&(kind, size)) {
             return cached.clone();
         }
-        // Loading the built-in pointer reads the live one: never while a crop is installed.
-        if self.current.is_some() {
+        // Loading the built-in pointer reads the live one: never while ours is installed.
+        if self.installed() {
             self.restore();
         }
         let loaded = unsafe { self.load(kind, size) }.map(Rc::new);
@@ -824,9 +992,11 @@ impl Worker {
     }
 
     fn restore(&mut self) {
-        if self.current.take().is_some() || CROPPED.load(Ordering::SeqCst) {
+        let cropped = self.current.take().is_some();
+        let hidden = std::mem::take(&mut self.hidden);
+        if cropped || hidden || CROPPED.load(Ordering::SeqCst) {
             restore_system_cursors();
-            self.log_line("crop off");
+            self.log_line(if hidden { "drawn off" } else { "crop off" });
         }
     }
 
@@ -840,13 +1010,12 @@ impl Worker {
 
     fn deactivate(&mut self) {
         self.restore();
-        self.hide_ghosts();
+        self.hide_window();
     }
 
-    fn ghost_window(&mut self, edge: Edge) -> Option<HWND> {
-        let i = edge.index();
-        if !self.ghosts[i].is_invalid() {
-            return Some(self.ghosts[i]);
+    fn window(&mut self) -> Option<HWND> {
+        if !self.window.is_invalid() {
+            return Some(self.window);
         }
         unsafe {
             let hinstance = HINSTANCE(GetModuleHandleW(None).ok()?.0);
@@ -876,13 +1045,13 @@ impl Worker {
                 None,
             )
             .ok()?;
-            self.ghosts[i] = hwnd;
+            self.window = hwnd;
             Some(hwnd)
         }
     }
 
-    fn show_ghost(&mut self, edge: Edge, bmp: &GhostBitmap) {
-        let Some(hwnd) = self.ghost_window(edge) else {
+    fn show_window(&mut self, bmp: &GhostBitmap) {
+        let Some(hwnd) = self.window() else {
             return;
         };
         let (w, h) = (bmp.rect.width(), bmp.rect.height());
@@ -924,8 +1093,7 @@ impl Worker {
             }
             let _ = DeleteDC(mem);
             ReleaseDC(None, screen);
-            let i = edge.index();
-            if !self.shown[i] {
+            if !self.shown {
                 // Above everything, including other topmost windows that came up meanwhile.
                 let _ = SetWindowPos(
                     hwnd,
@@ -936,10 +1104,9 @@ impl Worker {
                     0,
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
                 );
-                self.shown[i] = true;
+                self.shown = true;
                 self.log_line(&format!(
-                    "ghost {:?} on: ({}, {})-({}, {})",
-                    edge,
+                    "window on: ({}, {})-({}, {})",
                     bmp.rect.left(),
                     bmp.rect.top(),
                     bmp.rect.right(),
@@ -949,20 +1116,13 @@ impl Worker {
         }
     }
 
-    fn hide_ghost(&mut self, edge: Edge) {
-        let i = edge.index();
-        if self.shown[i] {
+    fn hide_window(&mut self) {
+        if self.shown {
             unsafe {
-                let _ = ShowWindow(self.ghosts[i], SW_HIDE);
+                let _ = ShowWindow(self.window, SW_HIDE);
             }
-            self.shown[i] = false;
-            self.log_line(&format!("ghost {:?} off", edge));
-        }
-    }
-
-    fn hide_ghosts(&mut self) {
-        for edge in Edge::ALL {
-            self.hide_ghost(edge);
+            self.shown = false;
+            self.log_line("window off");
         }
     }
 }
@@ -976,5 +1136,12 @@ mod tests {
         for (x, y) in [(0, 0), (-1, -1), (3839, -1080), (i32::MIN, i32::MAX), (4521, 2163)] {
             assert_eq!(unpack(pack(x, y)), (x, y));
         }
+    }
+
+    #[test]
+    fn the_middle_of_a_screen_is_inside_it() {
+        // A tall screen right of the main one (Zone::center_pixel would give x = 6101 here).
+        let b = crate::geometry::Rect::new(3840, -396, 682, 2560);
+        assert_eq!(middle(b), (4181, 884));
     }
 }
