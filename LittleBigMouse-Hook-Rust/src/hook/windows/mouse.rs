@@ -84,9 +84,10 @@ fn process(code: i32, wparam: WPARAM, lparam: LPARAM) -> bool {
     if e.handled {
         CROSSINGS.fetch_add(1, Ordering::Relaxed);
     }
-    // Where the pointer ends up: LBM placed it itself (a crossing), or Windows applies this move.
+    // Where the pointer ends up: LBM placed it itself (a crossing), or Windows applies this move
+    // up to the clip LBM may just have set (the edge cursor applies it).
     let (x, y) = if e.handled { super::cursor_pos() } else { loc };
-    super::edge_cursor::notify(x, y);
+    super::edge_cursor::notify(x, y, e.handled);
     e.handled
 }
 

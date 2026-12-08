@@ -55,7 +55,7 @@ use std::time::{Duration, Instant};
 
 use windows::core::{s, w, PCWSTR};
 use windows::Win32::Foundation::{
-    COLORREF, FALSE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM,
+    COLORREF, FALSE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
     CreateBitmap, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, GetDIBits,
@@ -71,7 +71,7 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForSystem, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
     CopyIcon, CreateIconIndirect, CreateWindowExW, DefWindowProcW, DestroyCursor, DestroyIcon,
-    CURSOR_CREATION_SCALING_NONE, DispatchMessageW, GetCursorInfo, GetCursorPos, GetIconInfo, GetMessageW, LoadCursorW, LoadImageW, MsgWaitForMultipleObjects,
+    CURSOR_CREATION_SCALING_NONE, DispatchMessageW, GetClipCursor, GetCursorInfo, GetCursorPos, GetIconInfo, GetMessageW, LoadCursorW, LoadImageW, MsgWaitForMultipleObjects,
     PeekMessageW, PostThreadMessageW, RegisterClassExW, SetSystemCursor, SetWindowPos, ShowWindow,
     SystemParametersInfoW, TranslateMessage, UpdateLayeredWindow, CURSORINFO, CURSOR_SHOWING,
     HCURSOR, HICON, HWND_TOPMOST, ICONINFO, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_HELP, IDC_IBEAM,
@@ -174,9 +174,13 @@ static FIRST_KIND: AtomicUsize = AtomicUsize::new(0);
 /// `EdgeCursorLog`, for the threads that have no settings of their own.
 static LOG: AtomicBool = AtomicBool::new(false);
 
-/// Called by the mouse hook for every deduplicated move, with where the pointer ends up.
+/// Called by the mouse hook for every deduplicated move: `(x, y)` is where LBM put the pointer
+/// (`placed`), or else the move Windows is about to apply. Windows stops that move at the clip,
+/// which LBM sets to hold the pointer at an edge (border resistance, no screen beyond), so the
+/// hook's point can lie past the edge, even on the neighbour's pixels where the pointer never
+/// goes: drawn there, it showed for a frame beside the edge.
 #[inline]
-pub fn notify(x: i32, y: i32) {
+pub fn notify(x: i32, y: i32, placed: bool) {
     if !ENABLED.load(Ordering::Relaxed) {
         return;
     }
@@ -188,6 +192,7 @@ pub fn notify(x: i32, y: i32) {
     {
         return;
     }
+    let (x, y) = if placed { (x, y) } else { inside_clip(x, y) };
     LAST_POS.store(pack(x, y), Ordering::Relaxed);
     if !PENDING.swap(true, Ordering::AcqRel) {
         let tid = TID.load(Ordering::Relaxed);
@@ -198,6 +203,15 @@ pub fn notify(x: i32, y: i32) {
             }
         }
     }
+}
+
+/// Where Windows stops a move to `(x, y)`: inside the current cursor clip.
+fn inside_clip(x: i32, y: i32) -> (i32, i32) {
+    let mut r = RECT::default();
+    if unsafe { GetClipCursor(&mut r) }.is_err() || r.right <= r.left || r.bottom <= r.top {
+        return (x, y);
+    }
+    (x.clamp(r.left, r.right - 1), y.clamp(r.top, r.bottom - 1))
 }
 
 /// Called after a layout load: drop the quiet box (it was computed for the old geometry).
@@ -405,7 +419,8 @@ fn log(line: &str) {
     }
     if let Some(path) = crate::platform::paths::lbm_data_file("edge-cursor.log") {
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-            let _ = writeln!(f, "{} {line}", now_ms());
+            // One write per line: two threads log, and split writes interleaved their lines.
+            let _ = f.write_all(format!("{} {line}\n", now_ms()).as_bytes());
         }
     }
 }
@@ -818,6 +833,13 @@ impl Worker {
             return;
         }
         self.refresh_layout();
+        // A point on no screen (a push past a corner, where Windows keeps the pointer on the
+        // nearest screen without a clip): take the real position rather than give up drawing,
+        // which would hand the pointer back to Windows at the edge.
+        let tip = match self.layout.as_ref() {
+            Some(l) if l.containing_pixel(Point::new(tip.0, tip.1)).is_none() => cursor_pos(),
+            _ => tip,
+        };
         let point = Point::new(tip.0, tip.1);
 
         // Far from every edge of its screen: nothing can spill, and the hook can stay quiet.
