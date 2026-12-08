@@ -42,6 +42,9 @@
 //!
 //! Settings (HKCU\Software\Mgth\LittleBigMouse\Enhanced, DWORD):
 //! - `EdgeCursor`: 0 off, 1 crop only, 2 drawn (default 2);
+//! - `EdgeCursorSplit` (mode 2): 1 draw the part past the edge on the neighbour, where it
+//!   physically belongs (default); 0 draw only on the tip's screen, cut at its edge, so nothing
+//!   is left on the far side of the bezels while the pointer passes;
 //! - `EdgeCursorSize`: 0 size the pointer by the DPI of the tip's screen (default), 1 by the
 //!   system DPI (for setups where Windows draws one pointer size on every screen);
 //! - `EdgeCursorLog`: 1 appends state changes to `%LOCALAPPDATA%\Mgth\LittleBigMouse\edge-cursor.log`,
@@ -657,6 +660,8 @@ type CropKey = (usize, i32, (i32, i32, i32, i32));
 struct Worker {
     shared: &'static Shared,
     mode: u32,
+    /// Mode 2: draw the part past the edge on the neighbour (`EdgeCursorSplit`).
+    split: bool,
     size_mode: u32,
     base_size: i32,
     log: bool,
@@ -697,6 +702,7 @@ impl Worker {
         Worker {
             shared,
             mode: 2,
+            split: true,
             size_mode: 0,
             base_size: 32,
             log: false,
@@ -735,8 +741,9 @@ impl Worker {
         let scaling = disable_cursor_scaling();
         self.read_settings();
         self.log_line(&format!(
-            "start: mode {} size mode {} base {} cursor scaling {}",
+            "start: mode {} split {} size mode {} base {} cursor scaling {}",
             self.mode,
+            self.split as u8,
             self.size_mode,
             self.base_size,
             match scaling {
@@ -781,10 +788,15 @@ impl Worker {
     }
 
     fn read_settings(&mut self) {
+        let before = (self.mode, self.split);
         self.mode = read_dword(SETTINGS_KEY, w!("EdgeCursor")).unwrap_or(2).min(2);
+        self.split = read_dword(SETTINGS_KEY, w!("EdgeCursorSplit")) != Some(0);
         self.size_mode = read_dword(SETTINGS_KEY, w!("EdgeCursorSize")).unwrap_or(0).min(1);
         self.log = read_dword(SETTINGS_KEY, w!("EdgeCursorLog")) == Some(1);
         LOG.store(self.log, Ordering::Relaxed);
+        if self.settings_read.is_some() && before != (self.mode, self.split) {
+            self.log_line(&format!("settings: mode {} split {}", self.mode, self.split as u8));
+        }
         let base = read_dword(CURSORS_KEY, w!("CursorBaseSize")).unwrap_or(32) as i32;
         let base = base.clamp(16, 256);
         if base != self.base_size {
@@ -955,7 +967,12 @@ impl Worker {
                     self.deactivate("no layout");
                     return;
                 };
-                let origin = self.origin.filter(|o| layout.arena.get(*o).is_some()).unwrap_or(zone);
+                // Drawn on the tip's screen only, the pointer simply has that screen's size.
+                let origin = if self.split {
+                    self.origin.filter(|o| layout.arena.get(*o).is_some()).unwrap_or(zone)
+                } else {
+                    zone
+                };
                 (
                     origin,
                     middle(layout.arena[origin].pixels_bounds()),
@@ -1008,8 +1025,11 @@ impl Worker {
                     }]
                 }
             };
+            // The first part is the tip's screen; the rest are the neighbours' pieces.
+            let pieces = if self.split { parts.len() } else { 1 };
             let bitmaps: Vec<GhostBitmap> = parts
                 .iter()
+                .take(pieces)
                 .filter_map(|p| edge_cursor::render_part(&loaded.img, p))
                 .collect();
             match edge_cursor::compose(&bitmaps) {
@@ -1019,8 +1039,9 @@ impl Worker {
             if in_band {
                 if !self.hidden {
                     self.log_line(&format!(
-                        "drawn on: kind {kind} size {size} origin {} speed {:.1} px/ms margin {margin}",
+                        "drawn on: kind {kind} size {size} origin {} split {} speed {:.1} px/ms margin {margin}",
                         self.zone_name(origin),
+                        self.split as u8,
                         self.speed
                     ));
                 }
