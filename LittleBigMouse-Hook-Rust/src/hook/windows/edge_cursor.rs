@@ -11,7 +11,7 @@
 //! - **crop** (mode 1): the current system pointer is replaced by a copy whose pixels past the
 //!   edge are transparent, so Windows draws nothing at the wrong place; nothing is drawn.
 //!
-//! Leaving the band restores the user's pointer scheme with `SPI_SETCURSORS`.
+//! Leaving the band (after `LINGER`) restores the user's pointer scheme with `SPI_SETCURSORS`.
 //!
 //! Pointers built here are pixel-exact: by default Windows 11 rescales a pointer created from
 //! memory for the monitor it is shown on, which changes its size near an edge and moves the cut
@@ -31,6 +31,10 @@
 //! - **Reach.** The drawn band starts half a pointer from the edge, or 12 ms of travel ahead for
 //!   a fast pointer (at most 64 px), so a crossing never happens with Windows' pointer still
 //!   up; it ends at twice that, so hovering at its border does not flip between the two.
+//!   Windows' pointers come back only 400 ms after leaving it: going back and forth across an
+//!   edge then finds them still blank, instead of queuing the blank behind a reload (measured:
+//!   Windows' pointer still up 25 ms on average, up to 157 ms, after the drawn one appeared). The
+//!   shape on screen is blanked first.
 //! - **Always restorable.** The original scheme comes back on leaving the band, on unhook, pause,
 //!   quit, a worker panic, and on the next start if the process died with a crop installed (a
 //!   registry marker remembers that).
@@ -39,13 +43,14 @@
 //! - `EdgeCursor`: 0 off, 1 crop only, 2 drawn (default 2);
 //! - `EdgeCursorSize`: 0 size the pointer by the DPI of the tip's screen (default), 1 by the
 //!   system DPI (for setups where Windows draws one pointer size on every screen);
-//! - `EdgeCursorLog`: 1 appends state changes to `%LOCALAPPDATA%\Mgth\LittleBigMouse\edge-cursor.log`.
+//! - `EdgeCursorLog`: 1 appends state changes to `%LOCALAPPDATA%\Mgth\LittleBigMouse\edge-cursor.log`,
+//!   with how long each blank/restore waited and took on the pointer thread.
 
 use std::collections::HashMap;
 use std::io::Write as _;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use windows::core::{s, w, PCWSTR};
@@ -93,6 +98,10 @@ const WM_POINTERS_DONE: u32 = WM_APP + 5;
 const LEAD_MS: f64 = 12.0;
 /// Upper bound for that reach, in pixels of the tip's screen (doubled while drawing).
 const MAX_MARGIN: i32 = 64;
+/// Windows' pointers come back only after this long clear of every shared edge. Giving them
+/// back is a ~20 ms reload on the pointer thread; a pointer that turns back to the edge before
+/// it ends waits behind it for the blank, with Windows' pointer showing across the edge.
+const LINGER: Duration = Duration::from_millis(400);
 
 const SETTINGS_KEY: PCWSTR = w!("Software\\Mgth\\LittleBigMouse\\Enhanced");
 const CURSORS_KEY: PCWSTR = w!("Control Panel\\Cursors");
@@ -158,6 +167,12 @@ static BLANK_APPLIED: AtomicBool = AtomicBool::new(false);
 /// value it fully applied in `DONE_GEN`.
 static REQ_GEN: AtomicU32 = AtomicU32::new(0);
 static DONE_GEN: AtomicU32 = AtomicU32::new(0);
+/// When the last request was made (ms since the Unix epoch), for the log.
+static REQ_AT: AtomicU64 = AtomicU64::new(0);
+/// The shape on screen when the blank was asked for: blanked first.
+static FIRST_KIND: AtomicUsize = AtomicUsize::new(0);
+/// `EdgeCursorLog`, for the threads that have no settings of their own.
+static LOG: AtomicBool = AtomicBool::new(false);
 
 /// Called by the mouse hook for every deduplicated move, with where the pointer ends up.
 #[inline]
@@ -245,12 +260,19 @@ fn pointers_thread() {
             let generation = REQ_GEN.load(Ordering::Acquire);
             let want = WANT_BLANK.load(Ordering::Acquire);
             if want != BLANK_APPLIED.load(Ordering::Acquire) {
+                let start = now_ms();
+                let waited = start.saturating_sub(REQ_AT.load(Ordering::Acquire));
                 if want {
                     blank_all(&mut blank);
                 } else {
                     restore_system_cursors();
                 }
                 BLANK_APPLIED.store(want, Ordering::Release);
+                log(&format!(
+                    "pointers {}: waited {waited} ms, took {} ms",
+                    if want { "blank" } else { "back" },
+                    now_ms().saturating_sub(start)
+                ));
             }
             if REQ_GEN.load(Ordering::Acquire) == generation {
                 DONE_GEN.store(generation, Ordering::Release);
@@ -287,7 +309,10 @@ fn blank_all(blank: &mut Option<HICON>) {
     };
     set_marker(true);
     CROPPED.store(true, Ordering::SeqCst);
-    for (_, id, _) in KINDS {
+    // The shape on screen first: it is the one Windows would draw across the edge meanwhile.
+    let first = FIRST_KIND.load(Ordering::Acquire).min(KINDS.len() - 1);
+    let order = std::iter::once(first).chain((0..KINDS.len()).filter(|&i| i != first));
+    for id in order.map(|i| KINDS[i].1) {
         // SetSystemCursor takes ownership of (and destroys) what it is given: hand it a copy.
         if let Ok(copy) = unsafe { CopyIcon(b) } {
             if unsafe { SetSystemCursor(HCURSOR(copy.0), SYSTEM_CURSOR_ID(id)) }.is_err() {
@@ -364,6 +389,25 @@ fn restore_system_cursors() {
     }
     CROPPED.store(false, Ordering::SeqCst);
     set_marker(false);
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// With `EdgeCursorLog` = 1: one line to `edge-cursor.log`, stamped in ms since the Unix epoch.
+fn log(line: &str) {
+    if !LOG.load(Ordering::Relaxed) {
+        return;
+    }
+    if let Some(path) = crate::platform::paths::lbm_data_file("edge-cursor.log") {
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(f, "{} {line}", now_ms());
+        }
+    }
 }
 
 /// Pointers created on this thread from now on are never rescaled per monitor. Returns the
@@ -620,6 +664,8 @@ struct Worker {
     fallback_blank: Option<HICON>,
     /// The screen the pointer was last wholly on: its physical size is kept across an edge.
     origin: Option<ZoneId>,
+    /// Since when the pointer is clear of every shared edge while still drawn (see `LINGER`).
+    clear_since: Option<Instant>,
     /// The layered window that draws the pointer (mode 2).
     window: HWND,
     shown: bool,
@@ -651,6 +697,7 @@ impl Worker {
             speed: 0.0,
             fallback_blank: None,
             origin: None,
+            clear_since: None,
             window: HWND::default(),
             shown: false,
             class_registered: false,
@@ -721,6 +768,7 @@ impl Worker {
         self.mode = read_dword(SETTINGS_KEY, w!("EdgeCursor")).unwrap_or(2).min(2);
         self.size_mode = read_dword(SETTINGS_KEY, w!("EdgeCursorSize")).unwrap_or(0).min(1);
         self.log = read_dword(SETTINGS_KEY, w!("EdgeCursorLog")) == Some(1);
+        LOG.store(self.log, Ordering::Relaxed);
         let base = read_dword(CURSORS_KEY, w!("CursorBaseSize")).unwrap_or(32) as i32;
         let base = base.clamp(16, 256);
         if base != self.base_size {
@@ -733,17 +781,8 @@ impl Worker {
     }
 
     fn log_line(&self, line: &str) {
-        if !self.log {
-            return;
-        }
-        if let Some(path) = crate::platform::paths::lbm_data_file("edge-cursor.log") {
-            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-                let ms = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis())
-                    .unwrap_or(0);
-                let _ = writeln!(f, "{ms} {line}");
-            }
+        if self.log {
+            log(line);
         }
     }
 
@@ -917,12 +956,19 @@ impl Worker {
             let near = edge_cursor::parts(layout, point, ink.grown(margin), k);
             let in_band = near.is_some();
             let parts = match near {
-                Some(parts) => parts,
+                Some(parts) => {
+                    self.clear_since = None;
+                    parts
+                }
                 None => {
-                    // Clear of every shared edge: Windows draws its own pointer again, once
-                    // the pointer thread has reloaded it. Until then ours stays under the tip.
+                    // Clear of every shared edge: after LINGER, Windows draws its own pointer
+                    // again, once the pointer thread has reloaded it. Until then ours stays
+                    // under the tip.
                     self.set_origin(zone);
-                    self.want_blank(false);
+                    let since = *self.clear_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= LINGER {
+                        self.want_blank(false);
+                    }
                     if self.restored() {
                         self.hide_window();
                         return;
@@ -952,6 +998,7 @@ impl Worker {
                     ));
                 }
                 // After the drawn pointer is up, so there is no frame without a pointer.
+                FIRST_KIND.store(kind, Ordering::Release);
                 self.want_blank(true);
                 self.set_origin(origin);
             }
@@ -1028,6 +1075,7 @@ impl Worker {
             return;
         }
         self.hidden = on;
+        REQ_AT.store(now_ms(), Ordering::Release);
         WANT_BLANK.store(on, Ordering::Release);
         REQ_GEN.fetch_add(1, Ordering::AcqRel);
         let tid = POINTERS_TID.load(Ordering::Acquire);
@@ -1206,6 +1254,7 @@ impl Worker {
     }
 
     fn deactivate(&mut self) {
+        self.clear_since = None;
         self.restore();
         self.hide_window();
     }

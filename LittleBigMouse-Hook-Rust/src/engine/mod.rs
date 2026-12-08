@@ -553,20 +553,30 @@ impl MouseEngine {
         let r = self.layout.arena[zone_out].pixels_bounds();
 
         self.save_clip(env);
+        // Walk the clip path like the C++, but stop before the leg on the target screen.
+        // Clipping the cursor INTO the target parks it on the clamped point (its old x, one
+        // pixel inside the target) until the move below, and a frame shown in between draws the
+        // pointer there: on screens of different pitch it flashes beside where it lands.
         let mut pos = e.point;
+        let mut clip = self.old_clip_rect;
         for rect in &travel {
             if rect.contains(pos) {
                 continue;
             }
-            env.set_clip(*rect);
-            pos = env.get_mouse_location();
-            if rect.contains(p_out) {
+            if rect.contains(p_out) || within(*rect, r) {
                 break;
             }
+            env.set_clip(*rect);
+            clip = *rect;
+            pos = env.get_mouse_location();
         }
 
-        env.set_clip(r);
+        // One move straight to the target point: open the clip just enough to hold the cursor
+        // where it is and the target (so the clip itself moves nothing), move, then confine the
+        // cursor to the target as before.
+        env.set_clip(hull(clip, r));
         env.set_mouse_location(p_out);
+        env.set_clip(r);
         e.handled = true;
     }
 
@@ -596,6 +606,24 @@ impl Default for MouseEngine {
     }
 }
 
+/// `inner` lies wholly inside `outer`.
+fn within(inner: Rect<i32>, outer: Rect<i32>) -> bool {
+    inner.left() >= outer.left()
+        && inner.top() >= outer.top()
+        && inner.right() <= outer.right()
+        && inner.bottom() <= outer.bottom()
+}
+
+/// The smallest rectangle holding both (just `b` when `a` is empty).
+fn hull(a: Rect<i32>, b: Rect<i32>) -> Rect<i32> {
+    if a.is_empty() {
+        return b;
+    }
+    let left = a.left().min(b.left());
+    let top = a.top().min(b.top());
+    Rect::new(left, top, a.right().max(b.right()) - left, a.bottom().max(b.bottom()) - top)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -608,6 +636,10 @@ mod tests {
         hidden: bool,
         clipped_sub: bool,
         tick: u64,
+        /// Behave like Windows: a clip pulls the cursor inside it, a move stops at the clip.
+        windows_like: bool,
+        /// Every position the cursor took (windows_like only).
+        trail: Vec<Point<i32>>,
     }
 
     impl FakeCursor {
@@ -621,6 +653,20 @@ mod tests {
                 hidden: false,
                 clipped_sub: false,
                 tick: 0,
+                windows_like: false,
+                trail: Vec::new(),
+            }
+        }
+
+        fn place(&mut self, p: Point<i32>) {
+            let c = self.clip;
+            let p = Point::new(
+                p.x().clamp(c.left(), c.right() - 1),
+                p.y().clamp(c.top(), c.bottom() - 1),
+            );
+            if p != self.pos {
+                self.pos = p;
+                self.trail.push(p);
             }
         }
     }
@@ -630,13 +676,20 @@ mod tests {
             self.pos
         }
         fn set_mouse_location(&mut self, location: Point<i32>) {
-            self.pos = location;
+            if self.windows_like {
+                self.place(location);
+            } else {
+                self.pos = location;
+            }
         }
         fn get_clip(&self) -> Rect<i32> {
             self.clip
         }
         fn set_clip(&mut self, r: Rect<i32>) {
             self.clip = r;
+            if self.windows_like {
+                self.place(self.pos);
+            }
         }
         fn ctrl_down(&self) -> bool {
             self.ctrl
@@ -717,6 +770,25 @@ mod tests {
             .find(|&&z| eng.layout.arena[z].name == "Right")
             .unwrap();
         assert_eq!(eng.old_zone, Some(right));
+    }
+
+    #[test]
+    fn a_crossing_never_parks_the_cursor_on_the_target_beside_where_it_lands() {
+        // The hook sees a move before Windows applies it: the cursor is still at Left's edge.
+        // The C++ path clipped it into Right first, where it sat at its old y (1000) instead
+        // of the mapped one (922) until the final move, long enough to be drawn there.
+        let mut eng = engine();
+        let mut env = FakeCursor::new();
+        env.windows_like = true;
+        env.pos = Point::new(-1, 1000);
+        feed(&mut eng, &mut env, -1, 1000); // init in Left
+        let ev = feed(&mut eng, &mut env, 0, 1000);
+        assert!(ev.handled);
+        assert_eq!(env.pos, Point::new(0, 922));
+        assert_eq!(env.clip, Rect::new(0, 0, 3840, 2160), "confined to the target as before");
+        let right = Rect::new(0, 0, 3840, 2160);
+        let on_target: Vec<Point<i32>> = env.trail.iter().copied().filter(|&p| right.contains(p)).collect();
+        assert_eq!(on_target, vec![Point::new(0, 922)], "trail {:?}", env.trail);
     }
 
     #[test]
