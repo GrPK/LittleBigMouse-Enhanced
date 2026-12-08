@@ -2,12 +2,12 @@
 //!
 //! While the pointer comes within reach of an edge shared with another screen:
 //! - **drawn** (mode 2, default): every handled system pointer is replaced (`SetSystemCursor`)
-//!   by a blank one, and the worker draws the whole pointer in one click-through layered
-//!   window: the piece on the tip's screen at the tip, the piece past the edge on the neighbour
-//!   where it physically belongs (same link mapping as a crossing). Both pieces move in the
-//!   same frame, so they stay joined while the mouse moves, and a crossing never shows Windows'
-//!   pointer at the old shape for a frame. Across the edge the pointer keeps the physical size
-//!   of the screen it was last wholly on, and takes the new screen's size once wholly across.
+//!   by a blank one, and the worker draws the pointer in one click-through layered window, on
+//!   the tip's screen and cut at its edge, so nothing of it shows past the edge at Windows'
+//!   unmapped place. With `EdgeCursorSplit` = 1 it also draws the piece past the edge on the
+//!   neighbour where it physically belongs (same link mapping as a crossing), both pieces in the
+//!   same frame; across the edge the pointer then keeps the physical size of the screen it was
+//!   last wholly on, and takes the new screen's size once wholly across.
 //! - **crop** (mode 1): the current system pointer is replaced by a copy whose pixels past the
 //!   edge are transparent, so Windows draws nothing at the wrong place; nothing is drawn.
 //!
@@ -42,9 +42,10 @@
 //!
 //! Settings (HKCU\Software\Mgth\LittleBigMouse\Enhanced, DWORD):
 //! - `EdgeCursor`: 0 off, 1 crop only, 2 drawn (default 2);
-//! - `EdgeCursorSplit` (mode 2): 1 draw the part past the edge on the neighbour, where it
-//!   physically belongs (default); 0 draw only on the tip's screen, cut at its edge, so nothing
-//!   is left on the far side of the bezels while the pointer passes;
+//! - `EdgeCursorSplit` (mode 2): 0 draw only on the tip's screen, cut at its edge, so nothing
+//!   is left on the far side of the bezels while the pointer passes (default); 1 also draw the
+//!   part past the edge on the neighbour, where it physically belongs (across the bezels it
+//!   showed as a stray mark for a frame or two at each crossing);
 //! - `EdgeCursorSize`: 0 size the pointer by the DPI of the tip's screen (default), 1 by the
 //!   system DPI (for setups where Windows draws one pointer size on every screen);
 //! - `EdgeCursorLog`: 1 appends state changes to `%LOCALAPPDATA%\Mgth\LittleBigMouse\edge-cursor.log`,
@@ -702,7 +703,7 @@ impl Worker {
         Worker {
             shared,
             mode: 2,
-            split: true,
+            split: false,
             size_mode: 0,
             base_size: 32,
             log: false,
@@ -790,7 +791,7 @@ impl Worker {
     fn read_settings(&mut self) {
         let before = (self.mode, self.split);
         self.mode = read_dword(SETTINGS_KEY, w!("EdgeCursor")).unwrap_or(2).min(2);
-        self.split = read_dword(SETTINGS_KEY, w!("EdgeCursorSplit")) != Some(0);
+        self.split = read_dword(SETTINGS_KEY, w!("EdgeCursorSplit")) == Some(1);
         self.size_mode = read_dword(SETTINGS_KEY, w!("EdgeCursorSize")).unwrap_or(0).min(1);
         self.log = read_dword(SETTINGS_KEY, w!("EdgeCursorLog")) == Some(1);
         LOG.store(self.log, Ordering::Relaxed);
@@ -944,9 +945,10 @@ impl Worker {
         self.install_crop((kind, size, crop), &loaded.img);
     }
 
-    /// Mode 2: near a shared edge the system pointers are blank and the worker draws the whole
-    /// pointer in one layered window, every piece where it physically belongs. While the pointer
-    /// straddles two screens it keeps the physical size of the screen it was last wholly on.
+    /// Mode 2: near a shared edge the system pointers are blank and the worker draws the pointer
+    /// in one layered window, cut at the edge of the tip's screen. With `split` every piece is
+    /// drawn where it physically belongs, and while the pointer straddles two screens it keeps
+    /// the physical size of the screen it was last wholly on.
     fn update_drawn(&mut self, point: Point<i32>, kind: usize) {
         if self.current.is_some() {
             self.restore();
