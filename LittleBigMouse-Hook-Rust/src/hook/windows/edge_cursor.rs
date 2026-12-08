@@ -31,10 +31,11 @@
 //! - **Reach.** The drawn band starts half a pointer from the edge, or 12 ms of travel ahead for
 //!   a fast pointer (at most 64 px), so a crossing never happens with Windows' pointer still
 //!   up; it ends at twice that, so hovering at its border does not flip between the two.
-//!   Windows' pointers come back only 400 ms after leaving it: going back and forth across an
-//!   edge then finds them still blank, instead of queuing the blank behind a reload (measured:
-//!   Windows' pointer still up 25 ms on average, up to 157 ms, after the drawn one appeared). The
-//!   shape on screen is blanked first.
+//!   Windows' pointers come back only 1 s after leaving it (also when an application's own
+//!   pointer takes over meanwhile): going back and forth across an edge then finds them still
+//!   blank, instead of queuing the blank behind a reload (measured: Windows' pointer still up
+//!   25 ms on average, up to 157 ms, after the drawn one appeared). The shape on screen is
+//!   blanked first.
 //! - **Always restorable.** The original scheme comes back on leaving the band, on unhook, pause,
 //!   quit, a worker panic, and on the next start if the process died with a crop installed (a
 //!   registry marker remembers that).
@@ -99,9 +100,9 @@ const LEAD_MS: f64 = 12.0;
 /// Upper bound for that reach, in pixels of the tip's screen (doubled while drawing).
 const MAX_MARGIN: i32 = 64;
 /// Windows' pointers come back only after this long clear of every shared edge. Giving them
-/// back is a ~20 ms reload on the pointer thread; a pointer that turns back to the edge before
-/// it ends waits behind it for the blank, with Windows' pointer showing across the edge.
-const LINGER: Duration = Duration::from_millis(400);
+/// back is a 20-130 ms reload on the pointer thread; a pointer that turns back to the edge
+/// before it ends waits behind it for the blank, with Windows' pointer showing across the edge.
+const LINGER: Duration = Duration::from_millis(1000);
 
 const SETTINGS_KEY: PCWSTR = w!("Software\\Mgth\\LittleBigMouse\\Enhanced");
 const CURSORS_KEY: PCWSTR = w!("Control Panel\\Cursors");
@@ -755,7 +756,7 @@ impl Worker {
             while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
                 match msg.message {
                     WM_QUIT => {
-                        self.deactivate();
+                        self.deactivate("quit");
                         return;
                     }
                     WM_EDGE_MOVED => moved = true,
@@ -828,7 +829,7 @@ impl Worker {
             || self.shared.paused.load(Ordering::SeqCst)
             || self.shared.suspended.load(Ordering::SeqCst);
         if off {
-            self.deactivate();
+            self.deactivate("hook off, paused or suspended");
             set_quiet(None);
             return;
         }
@@ -848,7 +849,7 @@ impl Worker {
         let bounds = match self.layout.as_ref().and_then(|l| l.containing_pixel(point).map(|z| l.arena[z].pixels_bounds())) {
             Some(b) => b,
             None => {
-                self.deactivate();
+                self.deactivate("tip on no screen");
                 set_quiet(None);
                 return;
             }
@@ -862,7 +863,7 @@ impl Worker {
         // While the pointer is drawn (or Windows' is not back yet) every move must come here.
         let inside = tip.0 >= quiet.0 && tip.0 < quiet.2 && tip.1 >= quiet.1 && tip.1 < quiet.3;
         if inside && !self.drawing() {
-            self.deactivate();
+            self.deactivate("quiet");
             // Wholly on this screen: the next edge starts from its size.
             self.origin = None;
             self.last_move = None;
@@ -885,14 +886,18 @@ impl Worker {
             .iter()
             .position(|&h| !h.is_null() && h == ci.hCursor.0)
         else {
-            self.deactivate();
+            if self.mode == 2 && self.current.is_none() {
+                self.pause_drawn(&format!("pointer {:?} not handled", ci.hCursor.0));
+            } else {
+                self.deactivate("pointer not handled");
+            }
             return;
         };
 
         if self.settings_read.map_or(true, |t| t.elapsed() >= SETTINGS_EVERY) && !self.installed() {
             self.read_settings();
             if self.mode == 0 {
-                self.deactivate();
+                self.deactivate("edge cursor off");
                 return;
             }
         }
@@ -912,7 +917,7 @@ impl Worker {
         self.hide_window();
         let size = self.size_at((point.x(), point.y()));
         let Some(loaded) = self.image(kind, size) else {
-            self.deactivate();
+            self.deactivate("crop: no image");
             return;
         };
         let plan = match self.layout.as_ref() {
@@ -920,7 +925,7 @@ impl Worker {
             None => None,
         };
         let Some(plan) = plan else {
-            self.deactivate();
+            self.deactivate("crop: away from the edges");
             return;
         };
         let crop = loaded.img.crop_box(point, plan.keep);
@@ -939,7 +944,7 @@ impl Worker {
             self.preload(kind);
         }
         let Some(zone) = self.layout.as_ref().and_then(|l| l.containing_pixel(point)) else {
-            self.deactivate();
+            self.deactivate("tip on no screen");
             return;
         };
         self.track_speed(point, zone);
@@ -947,7 +952,7 @@ impl Worker {
         for _ in 0..2 {
             let (origin, origin_middle, tip_bounds) = {
                 let Some(layout) = self.layout.as_ref() else {
-                    self.deactivate();
+                    self.deactivate("no layout");
                     return;
                 };
                 let origin = self.origin.filter(|o| layout.arena.get(*o).is_some()).unwrap_or(zone);
@@ -959,12 +964,12 @@ impl Worker {
             };
             let size = self.size_at(origin_middle);
             let Some(loaded) = self.image(kind, size) else {
-                self.deactivate();
+                self.deactivate("no image");
                 return;
             };
             let margin = self.margin(self.size_at((point.x(), point.y())));
             let Some(layout) = self.layout.as_ref() else {
-                self.deactivate();
+                self.deactivate("no layout");
                 return;
             };
             let k = edge_cursor::physical_scale(layout, point, zone, origin);
@@ -1275,10 +1280,28 @@ impl Worker {
         }
     }
 
-    fn deactivate(&mut self) {
+    fn deactivate(&mut self, why: &str) {
+        if self.installed() || self.shown {
+            self.log_line(&format!("stop: {why}"));
+        }
         self.clear_since = None;
         self.restore();
         self.hide_window();
+    }
+
+    /// Mode 2 with nothing of ours to draw (an application's own pointer is up): Windows draws
+    /// that one, so the window goes, but the blank pointers stay for `LINGER`. Giving them back
+    /// at once, then blanking again when a handled shape returns at the edge, queued the blank
+    /// behind a 40-130 ms reload with Windows' pointer showing across the edge meanwhile.
+    fn pause_drawn(&mut self, why: &str) {
+        if self.shown {
+            self.log_line(&format!("pause: {why}"));
+        }
+        self.hide_window();
+        let since = *self.clear_since.get_or_insert_with(Instant::now);
+        if since.elapsed() >= LINGER {
+            self.want_blank(false);
+        }
     }
 
     fn window(&mut self) -> Option<HWND> {
