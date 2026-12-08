@@ -24,6 +24,13 @@
 //!   touches the engine lock (a contended lock makes the hook pass moves natively).
 //! - **Quiet box.** While the tip is far from every edge of its screen, the hook does not even
 //!   post: 4 relaxed loads per move.
+//! - **Pointer thread.** Blanking the system pointers is quick, but giving Windows' back
+//!   (`SPI_SETCURSORS` reloads the scheme) took ~20 ms on a 240 Hz test setup: 5 frames in which
+//!   the worker could not draw. A second thread applies blank/restore requests in order; the
+//!   worker keeps drawing the pointer until Windows' is back, then hides its window.
+//! - **Reach.** The drawn band starts half a pointer from the edge, or 12 ms of travel ahead for
+//!   a fast pointer (at most 64 px), so a crossing never happens with Windows' pointer still
+//!   up; it ends at twice that, so hovering at its border does not flip between the two.
 //! - **Always restorable.** The original scheme comes back on leaving the band, on unhook, pause,
 //!   quit, a worker panic, and on the next start if the process died with a crop installed (a
 //!   registry marker remembers that).
@@ -59,7 +66,7 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForSystem, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
     CopyIcon, CreateIconIndirect, CreateWindowExW, DefWindowProcW, DestroyCursor, DestroyIcon,
-    CURSOR_CREATION_SCALING_NONE, DispatchMessageW, GetCursorInfo, GetCursorPos, GetIconInfo, LoadCursorW, LoadImageW, MsgWaitForMultipleObjects,
+    CURSOR_CREATION_SCALING_NONE, DispatchMessageW, GetCursorInfo, GetCursorPos, GetIconInfo, GetMessageW, LoadCursorW, LoadImageW, MsgWaitForMultipleObjects,
     PeekMessageW, PostThreadMessageW, RegisterClassExW, SetSystemCursor, SetWindowPos, ShowWindow,
     SystemParametersInfoW, TranslateMessage, UpdateLayeredWindow, CURSORINFO, CURSOR_SHOWING,
     HCURSOR, HICON, HWND_TOPMOST, ICONINFO, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_HELP, IDC_IBEAM,
@@ -78,6 +85,14 @@ use crate::zones::{ZoneId, ZonesLayout};
 
 /// Posted by the hook: the pointer moved outside the quiet box.
 const WM_EDGE_MOVED: u32 = WM_APP + 3;
+/// To the pointer thread: apply `WANT_BLANK`.
+const WM_POINTERS_APPLY: u32 = WM_APP + 4;
+/// To the worker: the pointer thread caught up with a request.
+const WM_POINTERS_DONE: u32 = WM_APP + 5;
+/// How far ahead the drawn band reaches for a fast pointer: its speed times this.
+const LEAD_MS: f64 = 12.0;
+/// Upper bound for that reach, in pixels of the tip's screen (doubled while drawing).
+const MAX_MARGIN: i32 = 64;
 
 const SETTINGS_KEY: PCWSTR = w!("Software\\Mgth\\LittleBigMouse\\Enhanced");
 const CURSORS_KEY: PCWSTR = w!("Control Panel\\Cursors");
@@ -132,6 +147,18 @@ static CROPPED: AtomicBool = AtomicBool::new(false);
 /// The worker left its loop.
 static STOPPED: AtomicBool = AtomicBool::new(false);
 
+// Blanking and restoring the system pointers runs on its own thread: reloading the scheme
+// (`SPI_SETCURSORS`) takes ~20 ms, during which the worker keeps drawing the pointer.
+static POINTERS_TID: AtomicU32 = AtomicU32::new(0);
+/// The worker wants the system pointers blank.
+static WANT_BLANK: AtomicBool = AtomicBool::new(false);
+/// The system pointers are blank right now.
+static BLANK_APPLIED: AtomicBool = AtomicBool::new(false);
+/// Bumped by the worker on every change of `WANT_BLANK`; the pointer thread stores the last
+/// value it fully applied in `DONE_GEN`.
+static REQ_GEN: AtomicU32 = AtomicU32::new(0);
+static DONE_GEN: AtomicU32 = AtomicU32::new(0);
+
 /// Called by the mouse hook for every deduplicated move, with where the pointer ends up.
 #[inline]
 pub fn notify(x: i32, y: i32) {
@@ -177,12 +204,112 @@ pub fn shutdown() {
             std::thread::sleep(Duration::from_millis(5));
         }
     }
+    // The pointer thread must be gone first, or it could blank the pointers after the restore.
+    let tid = POINTERS_TID.load(Ordering::SeqCst);
+    if tid != 0 {
+        unsafe {
+            let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
+        }
+        let start = Instant::now();
+        while !POINTERS_STOPPED.load(Ordering::SeqCst) && start.elapsed() < Duration::from_millis(300) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
     if CROPPED.load(Ordering::SeqCst) {
         restore_system_cursors();
     }
 }
 
+static POINTERS_STOPPED: AtomicBool = AtomicBool::new(false);
+
+/// The pointer thread: applies `WANT_BLANK` in request order, then tells the worker.
+fn pointers_thread() {
+    let mut msg = MSG::default();
+    unsafe {
+        // Create the message queue before anyone can post to it.
+        let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+        POINTERS_TID.store(GetCurrentThreadId(), Ordering::SeqCst);
+    }
+    // The blank pointer is created here: never rescale it either.
+    let _ = disable_cursor_scaling();
+    let mut blank: Option<HICON> = None;
+    loop {
+        let got = unsafe { GetMessageW(&mut msg, None, 0, 0) };
+        if got.0 <= 0 {
+            break; // WM_QUIT or an error
+        }
+        if msg.message != WM_POINTERS_APPLY {
+            continue;
+        }
+        loop {
+            let generation = REQ_GEN.load(Ordering::Acquire);
+            let want = WANT_BLANK.load(Ordering::Acquire);
+            if want != BLANK_APPLIED.load(Ordering::Acquire) {
+                if want {
+                    blank_all(&mut blank);
+                } else {
+                    restore_system_cursors();
+                }
+                BLANK_APPLIED.store(want, Ordering::Release);
+            }
+            if REQ_GEN.load(Ordering::Acquire) == generation {
+                DONE_GEN.store(generation, Ordering::Release);
+                break;
+            }
+        }
+        let tid = TID.load(Ordering::Relaxed);
+        if tid != 0 {
+            unsafe {
+                let _ = PostThreadMessageW(tid, WM_POINTERS_DONE, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
+
+/// Every handled system pointer becomes blank: same position and hotspot, nothing drawn, so
+/// an application can switch shapes near an edge without Windows drawing its own pointer.
+fn blank_all(blank: &mut Option<HICON>) {
+    let b = match *blank {
+        Some(b) => b,
+        None => {
+            let img = Image {
+                width: 32,
+                height: 32,
+                hotspot: (0, 0),
+                px: vec![0; 32 * 32],
+            };
+            let Some(b) = (unsafe { make_cursor(&img) }) else {
+                return;
+            };
+            *blank = Some(b);
+            b
+        }
+    };
+    set_marker(true);
+    CROPPED.store(true, Ordering::SeqCst);
+    for (_, id, _) in KINDS {
+        // SetSystemCursor takes ownership of (and destroys) what it is given: hand it a copy.
+        if let Ok(copy) = unsafe { CopyIcon(b) } {
+            if unsafe { SetSystemCursor(HCURSOR(copy.0), SYSTEM_CURSOR_ID(id)) }.is_err() {
+                unsafe {
+                    let _ = DestroyIcon(copy);
+                }
+            }
+        }
+    }
+}
+
 pub fn spawn(shared: &'static Shared) {
+    let _ = std::thread::Builder::new()
+        .name("edge-cursor-pointers".into())
+        .spawn(|| {
+            if catch_unwind(pointers_thread).is_err() {
+                restore_system_cursors();
+                BLANK_APPLIED.store(false, Ordering::SeqCst);
+                eprintln!("[LittleBigMouse.Hook] edge cursor: pointer thread panicked");
+            }
+            POINTERS_STOPPED.store(true, Ordering::SeqCst);
+        });
     let _ = std::thread::Builder::new()
         .name("edge-cursor".into())
         .spawn(move || {
@@ -191,6 +318,15 @@ pub fn spawn(shared: &'static Shared) {
                 // The feature is off until the next start; the pointer must not stay cut.
                 ENABLED.store(false, Ordering::SeqCst);
                 QUIET[0].store(i32::MAX, Ordering::Release);
+                // Tell the pointer thread too, so it does not blank them again afterwards.
+                WANT_BLANK.store(false, Ordering::Release);
+                REQ_GEN.fetch_add(1, Ordering::AcqRel);
+                let tid = POINTERS_TID.load(Ordering::Acquire);
+                if tid != 0 {
+                    unsafe {
+                        let _ = PostThreadMessageW(tid, WM_POINTERS_APPLY, WPARAM(0), LPARAM(0));
+                    }
+                }
                 restore_system_cursors();
                 eprintln!("[LittleBigMouse.Hook] edge cursor: worker panicked, disabled");
             }
@@ -474,9 +610,14 @@ struct Worker {
     images: HashMap<(usize, i32), Option<Rc<Loaded>>>,
     crops: HashMap<CropKey, HICON>,
     current: Option<CropKey>,
-    /// Mode 2: every handled system pointer is blank right now.
+    /// Mode 2: the worker wants the system pointers blank (the pointer thread applies it).
     hidden: bool,
-    blank: Option<HICON>,
+    /// Last position seen, for the pointer speed.
+    last_move: Option<(Instant, Point<i32>, ZoneId)>,
+    /// Pointer speed in pixels per millisecond, smoothed.
+    speed: f64,
+    /// Blank pointer for when the pointer thread is not there.
+    fallback_blank: Option<HICON>,
     /// The screen the pointer was last wholly on: its physical size is kept across an edge.
     origin: Option<ZoneId>,
     /// The layered window that draws the pointer (mode 2).
@@ -506,7 +647,9 @@ impl Worker {
             crops: HashMap::new(),
             current: None,
             hidden: false,
-            blank: None,
+            last_move: None,
+            speed: 0.0,
+            fallback_blank: None,
             origin: None,
             window: HWND::default(),
             shown: false,
@@ -541,7 +684,7 @@ impl Worker {
 
         let mut recheck = false;
         loop {
-            let active = self.installed() || self.shown;
+            let active = self.current.is_some() || self.drawing();
             let timeout = if active || recheck { POLL } else { u32::MAX };
             unsafe {
                 let _ = MsgWaitForMultipleObjects(None, FALSE, timeout, QS_ALLINPUT);
@@ -639,7 +782,8 @@ impl Worker {
         let point = Point::new(tip.0, tip.1);
 
         // Far from every edge of its screen: nothing can spill, and the hook can stay quiet.
-        let margin = self.base_size * 3 + 8;
+        // (Room for the pointer plus the widest drawn band ahead of a fast one.)
+        let margin = self.base_size * 3 + MAX_MARGIN + 8;
         let bounds = match self.layout.as_ref().and_then(|l| l.containing_pixel(point).map(|z| l.arena[z].pixels_bounds())) {
             Some(b) => b,
             None => {
@@ -654,10 +798,13 @@ impl Worker {
             bounds.right() - margin,
             bounds.bottom() - margin,
         );
-        if tip.0 >= quiet.0 && tip.0 < quiet.2 && tip.1 >= quiet.1 && tip.1 < quiet.3 {
+        // While the pointer is drawn (or Windows' is not back yet) every move must come here.
+        let inside = tip.0 >= quiet.0 && tip.0 < quiet.2 && tip.1 >= quiet.1 && tip.1 < quiet.3;
+        if inside && !self.drawing() {
             self.deactivate();
             // Wholly on this screen: the next edge starts from its size.
             self.origin = None;
+            self.last_move = None;
             set_quiet(Some(quiet));
             return;
         }
@@ -727,30 +874,34 @@ impl Worker {
             self.restore();
         }
         if !self.hidden {
-            // Every size this shape can need while blank: loading one later would have to
-            // bring Windows' pointer back for a moment.
+            // Every size this shape can need while blank, loaded while Windows' pointer is up.
             self.preload(kind);
         }
+        let Some(zone) = self.layout.as_ref().and_then(|l| l.containing_pixel(point)) else {
+            self.deactivate();
+            return;
+        };
+        self.track_speed(point, zone);
         // Twice at most: once more when the pointer turns out to be wholly on the tip's screen.
         for _ in 0..2 {
-            let (zone, origin, origin_center) = {
+            let (origin, origin_middle, tip_bounds) = {
                 let Some(layout) = self.layout.as_ref() else {
                     self.deactivate();
                     return;
                 };
-                let Some(zone) = layout.containing_pixel(point) else {
-                    self.deactivate();
-                    return;
-                };
                 let origin = self.origin.filter(|o| layout.arena.get(*o).is_some()).unwrap_or(zone);
-                (zone, origin, middle(layout.arena[origin].pixels_bounds()))
+                (
+                    origin,
+                    middle(layout.arena[origin].pixels_bounds()),
+                    layout.arena[zone].pixels_bounds(),
+                )
             };
-            let size = self.size_at(origin_center);
+            let size = self.size_at(origin_middle);
             let Some(loaded) = self.image(kind, size) else {
                 self.deactivate();
                 return;
             };
-            let margin = (self.size_at((point.x(), point.y())) / 2).max(8);
+            let margin = self.margin(self.size_at((point.x(), point.y())));
             let Some(layout) = self.layout.as_ref() else {
                 self.deactivate();
                 return;
@@ -763,35 +914,80 @@ impl Worker {
                 self.set_origin(zone);
                 continue;
             }
-            let Some(parts) = edge_cursor::parts(layout, point, ink.grown(margin), k) else {
-                // Clear of every shared edge: Windows draws its own pointer again.
-                self.set_origin(zone);
-                self.leave_drawn();
-                return;
+            let near = edge_cursor::parts(layout, point, ink.grown(margin), k);
+            let in_band = near.is_some();
+            let parts = match near {
+                Some(parts) => parts,
+                None => {
+                    // Clear of every shared edge: Windows draws its own pointer again, once
+                    // the pointer thread has reloaded it. Until then ours stays under the tip.
+                    self.set_origin(zone);
+                    self.want_blank(false);
+                    if self.restored() {
+                        self.hide_window();
+                        return;
+                    }
+                    vec![edge_cursor::Part {
+                        zone,
+                        hotspot: (point.x() as f64, point.y() as f64),
+                        scale: k,
+                        clip: tip_bounds,
+                    }]
+                }
             };
             let bitmaps: Vec<GhostBitmap> = parts
                 .iter()
                 .filter_map(|p| edge_cursor::render_part(&loaded.img, p))
                 .collect();
-            if !self.hidden {
-                self.log_line(&format!(
-                    "drawn on: kind {kind} size {size} origin {}",
-                    self.zone_name(origin)
-                ));
-            }
             match edge_cursor::compose(&bitmaps) {
                 Some(bmp) => self.show_window(&bmp),
                 None => self.hide_window(),
             }
-            // After the drawn pointer is up, so there is no frame without a pointer.
-            self.hide_system_cursors();
-            self.set_origin(origin);
+            if in_band {
+                if !self.hidden {
+                    self.log_line(&format!(
+                        "drawn on: kind {kind} size {size} origin {} speed {:.1} px/ms margin {margin}",
+                        self.zone_name(origin),
+                        self.speed
+                    ));
+                }
+                // After the drawn pointer is up, so there is no frame without a pointer.
+                self.want_blank(true);
+                self.set_origin(origin);
+            }
             return;
         }
     }
 
+    /// Smoothed speed of the tip on its screen (a crossing's jump is not a speed).
+    fn track_speed(&mut self, point: Point<i32>, zone: ZoneId) {
+        let now = Instant::now();
+        if let Some((then, last, last_zone)) = self.last_move {
+            let dt = now.duration_since(then).as_secs_f64() * 1000.0;
+            if last_zone == zone && dt > 0.0 {
+                let d = ((point.x() - last.x()) as f64).hypot((point.y() - last.y()) as f64);
+                let v = d / dt.max(1.0);
+                self.speed = if dt > 50.0 { v } else { 0.5 * self.speed + 0.5 * v };
+            }
+        }
+        self.last_move = Some((now, point, zone));
+    }
+
+    /// How far ahead of the pointer the drawn band starts: half a pointer, or more for a fast
+    /// pointer so a crossing never catches Windows' pointer still up. Doubled while drawing, so
+    /// hovering at the border does not flip between the two.
+    fn margin(&self, tip_size: i32) -> i32 {
+        let ahead = (self.speed * LEAD_MS).round() as i32;
+        let m = ahead.max(tip_size / 2).max(8).min(MAX_MARGIN);
+        if self.hidden {
+            m * 2
+        } else {
+            m
+        }
+    }
+
     fn preload(&mut self, kind: usize) {
-        let centers: Vec<(i32, i32)> = match self.layout.as_ref() {
+        let middles: Vec<(i32, i32)> = match self.layout.as_ref() {
             Some(l) => l
                 .main_zones
                 .iter()
@@ -799,8 +995,8 @@ impl Worker {
                 .collect(),
             None => return,
         };
-        for c in centers {
-            let size = self.size_at(c);
+        for m in middles {
+            let size = self.size_at(m);
             let _ = self.image(kind, size);
         }
     }
@@ -821,55 +1017,48 @@ impl Worker {
             .map_or_else(|| "?".to_string(), |z| z.name.clone())
     }
 
-    /// A pointer of ours is installed: a crop (mode 1) or the blank pointers (mode 2).
+    /// A pointer of ours is installed or wanted: a crop (mode 1) or the blank pointers (mode 2).
     fn installed(&self) -> bool {
         self.current.is_some() || self.hidden
     }
 
-    /// Every handled system pointer becomes a blank one (same position, nothing drawn), so the
-    /// application can switch shapes without Windows drawing its own pointer at the edge.
-    fn hide_system_cursors(&mut self) {
-        if self.hidden {
+    /// Ask the pointer thread to blank the system pointers or give Windows' back.
+    fn want_blank(&mut self, on: bool) {
+        if self.hidden == on {
             return;
         }
-        let blank = match self.blank {
-            Some(b) => b,
-            None => {
-                let img = Image {
-                    width: 32,
-                    height: 32,
-                    hotspot: (0, 0),
-                    px: vec![0; 32 * 32],
-                };
-                let Some(b) = (unsafe { make_cursor(&img) }) else {
-                    self.log_line("blank: CreateIconIndirect failed");
-                    return;
-                };
-                self.blank = Some(b);
-                b
+        self.hidden = on;
+        WANT_BLANK.store(on, Ordering::Release);
+        REQ_GEN.fetch_add(1, Ordering::AcqRel);
+        let tid = POINTERS_TID.load(Ordering::Acquire);
+        let posted = tid != 0
+            && unsafe { PostThreadMessageW(tid, WM_POINTERS_APPLY, WPARAM(0), LPARAM(0)) }.is_ok();
+        if !posted {
+            // No pointer thread to do it: do it here, slow reload included.
+            if on {
+                blank_all(&mut self.fallback_blank);
+            } else {
+                restore_system_cursors();
             }
-        };
-        set_marker(true);
-        CROPPED.store(true, Ordering::SeqCst);
-        for (_, id, _) in KINDS {
-            // SetSystemCursor takes ownership of (and destroys) what it is given: hand it a copy.
-            if let Ok(copy) = unsafe { CopyIcon(blank) } {
-                if unsafe { SetSystemCursor(HCURSOR(copy.0), SYSTEM_CURSOR_ID(id)) }.is_err() {
-                    unsafe {
-                        let _ = DestroyIcon(copy);
-                    }
-                }
-            }
+            BLANK_APPLIED.store(on, Ordering::Release);
+            DONE_GEN.store(REQ_GEN.load(Ordering::Acquire), Ordering::Release);
         }
-        self.hidden = true;
+        if !on {
+            self.log_line("drawn off");
+        }
     }
 
-    /// Back to Windows' own pointer, then the drawn one goes (no frame without a pointer).
-    fn leave_drawn(&mut self) {
-        if self.hidden {
-            self.restore();
-        }
-        self.hide_window();
+    /// Windows' own pointers are back and nothing is pending.
+    fn restored(&self) -> bool {
+        !self.hidden
+            && DONE_GEN.load(Ordering::Acquire) == REQ_GEN.load(Ordering::Acquire)
+            && !BLANK_APPLIED.load(Ordering::Acquire)
+    }
+
+    /// The worker is responsible for what is on screen: blank wanted, not yet restored, or
+    /// its window up.
+    fn drawing(&self) -> bool {
+        self.hidden || self.shown || !self.restored()
     }
 
     /// Pointer size in pixels on the tip's screen, as Windows picks it from the scheme.
@@ -893,9 +1082,17 @@ impl Worker {
         if let Some(cached) = self.images.get(&(kind, size)) {
             return cached.clone();
         }
-        // Loading the built-in pointer reads the live one: never while ours is installed.
-        if self.installed() {
-            self.restore();
+        // A pointer from the scheme is read from its file. A built-in one is read from the live
+        // pointer: never while ours is installed (a crop is undone first; blank pointers would
+        // read as nothing, so that one waits, uncached, for Windows' pointer to be back).
+        let from_file = read_string(CURSORS_KEY, KINDS[kind].2).is_some_and(|p| !p.trim().is_empty());
+        if !from_file {
+            if self.current.is_some() {
+                self.restore();
+            }
+            if self.hidden || BLANK_APPLIED.load(Ordering::Acquire) {
+                return None;
+            }
         }
         let loaded = unsafe { self.load(kind, size) }.map(Rc::new);
         self.log_line(&format!(
@@ -991,13 +1188,13 @@ impl Worker {
         self.current = Some(key);
     }
 
+    /// Undo a crop now, and ask for Windows' pointers back if they are blank.
     fn restore(&mut self) {
-        let cropped = self.current.take().is_some();
-        let hidden = std::mem::take(&mut self.hidden);
-        if cropped || hidden || CROPPED.load(Ordering::SeqCst) {
+        if self.current.take().is_some() {
             restore_system_cursors();
-            self.log_line(if hidden { "drawn off" } else { "crop off" });
+            self.log_line("crop off");
         }
+        self.want_blank(false);
     }
 
     fn clear_crops(&mut self) {
